@@ -1,0 +1,7 @@
+---
+# ansible.builtin.service dispatches to systemd or OpenRC per platform
+- name: Restart loki
+  ansible.builtin.service:
+    name: loki
+    state: restarted
+  become: true
