@@ -1,0 +1,5 @@
+---
+# Same GOLD as the default scenario (imported to avoid drift between the
+# two copies); containers run REAL systemd (safe cgroup-v2 wrapper), so
+# the service + restart assertions execute here too.
+- import_playbook: ../default/verify.yml

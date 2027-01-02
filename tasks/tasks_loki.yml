@@ -1,222 +1,312 @@
 ---
-  - name: Loki | Dependencies
-    package:
-       name:
-        - unzip
-       state: present
-    become: yes
-    tags:
-      - loki
+# NOTE: systemd vs OpenRC. The legacy role managed the service only under
+# systemd (and skipped it entirely when docker_test was set — old molecule
+# containers had no systemd). The boilerplate docker scenario now runs REAL
+# systemd (safe cgroup-v2 wrapper), and alpine319 uses OpenRC, so service
+# management is branch-selected on the detected service manager and runs
+# everywhere.
+- name: Loki | Detect service manager
+  ansible.builtin.set_fact:
+    loki_service_mgr: "{{ 'openrc' if ansible_service_mgr | default('systemd') == 'openrc' else 'systemd' }}"
 
-  - name: Loki | create group
-    group:
-       name: "{{ loki_group }}"
-       state: present
-    become: yes
-    tags:
-      - loki
+- name: Loki | Dependencies
+  ansible.builtin.package:
+    name:
+      - unzip
+    state: present
+  become: true
+  tags:
+    - loki
 
-  - name: Loki create user
-    user:
-      name: "{{ loki_user }}"
-      group: "{{ loki_group }}"
-      createhome: no
-      shell: /sbin/nologin
-      comment: "Loki User"
-      state: present
-    become: yes
-    tags:
-      - loki
+- name: Loki | create group
+  ansible.builtin.group:
+    name: "{{ loki_group }}"
+    state: present
+  become: true
+  tags:
+    - loki
 
-  - name: Loki | Ensure service folder
-    file:
-      path: "{{ loki_base_dir }}"
-      state: "directory"
-      owner: "{{ loki_user }}"
-      group: "{{ loki_group }}"
-      mode: '0755'
-    become: yes
-    tags:
-      - loki
+- name: Loki create user
+  ansible.builtin.user:
+    name: "{{ loki_user }}"
+    group: "{{ loki_group }}"
+    createhome: false
+    shell: /sbin/nologin
+    comment: "Loki User"
+    state: present
+  become: true
+  tags:
+    - loki
 
-  - name: Loki | Ensure config folder
-    file:
-      path: "{{ loki_config_dir }}"
-      state: "directory"
-      owner: "root"
-      group: "{{ loki_group }}"
-      mode: '0755'
-    become: yes
-    tags:
-      - loki
+- name: Loki | Ensure service folder
+  ansible.builtin.file:
+    path: "{{ loki_base_dir }}"
+    state: directory
+    owner: "{{ loki_user }}"
+    group: "{{ loki_group }}"
+    mode: "0755"
+  become: true
+  tags:
+    - loki
 
-  - name: Loki | Ensure wal folder
-    file:
-      path: "{{ loki_wal_dir }}"
-      state: "directory"
-      owner: "{{ loki_user }}"
-      group: "{{ loki_group }}"
-      mode: '0755'
-    become: yes
-    when: loki_wal_enabled|bool
-    tags:
-      - loki
+- name: Loki | Ensure config folder
+  ansible.builtin.file:
+    path: "{{ loki_config_dir }}"
+    state: directory
+    owner: root
+    group: "{{ loki_group }}"
+    mode: "0755"
+  become: true
+  tags:
+    - loki
 
-  - name: Loki | Download distribution
-    get_url:
-      url: "{{ loki_dist_url }}"
-      dest: "{{ loki_dist_location }}"
-    become: yes
-    become_user: "{{ loki_user }}"
-    tags:
-      - loki
+- name: Loki | Ensure storage folder (tsdb chunks/index/compactor live here)
+  ansible.builtin.file:
+    path: "{{ loki_storage_dir }}"
+    state: directory
+    owner: "{{ loki_user }}"
+    group: "{{ loki_group }}"
+    mode: "0755"
+  become: true
+  tags:
+    - loki
 
-  - name: Loki | unpack distribution
-    unarchive:
-      src: "{{ loki_dist_location }}"
-      dest: "{{ loki_base_dir }}"
-      remote_src: yes
-      mode: u+rw,g-wx,o-rwx
-    become: yes
-    tags:
-      - loki
+- name: Loki | Ensure wal folder
+  ansible.builtin.file:
+    path: "{{ loki_wal_dir }}"
+    state: directory
+    owner: "{{ loki_user }}"
+    group: "{{ loki_group }}"
+    mode: "0755"
+  when: loki_wal_enabled | bool
+  become: true
+  tags:
+    - loki
 
-  - name: Loki | Specify permissions
-    file:
-      dest: "{{ loki_base_dir }}/loki-linux-{{ package_architecture }}"
-      mode: "u=rwx,g=rx,o=rx"
-      owner: "root"
-      group: "{{ loki_group }}"
-    become: yes
-    tags:
-      - loki
+- name: Loki | Download distribution (sha256 pinned against the official SHA256SUMS sidecar)
+  ansible.builtin.get_url:
+    url: "{{ loki_dist_url }}"
+    dest: "{{ loki_dist_location }}"
+    owner: "{{ loki_user }}"
+    group: "{{ loki_group }}"
+    mode: "0644"
+    checksum: "sha256:{{ loki_artifact_checksums['loki'][package_architecture] }}"
+  become: true
+  become_user: "{{ loki_user }}"
+  tags:
+    - loki
 
-  - name: Loki | link distrution
-    file:
-      src: "{{ loki_base_dir }}/loki-linux-{{ package_architecture }}"
-      dest: "{{ loki_base_dir }}/loki"
-      owner: "root"
-      group: "{{ loki_group }}"
-      state: link
-    become: yes
-    tags:
-      - loki
+- name: Loki | unpack distribution
+  ansible.builtin.unarchive:
+    src: "{{ loki_dist_location }}"
+    dest: "{{ loki_base_dir }}"
+    remote_src: true
+    mode: u+rw,g-wx,o-rwx
+    # zip archives re-extract unconditionally (no tar-style content check),
+    # stamp on the pinned version instead: a version bump clears the skip
+    creates: "{{ loki_base_dir }}/.loki-{{ loki_version }}-installed"
+  become: true
+  tags:
+    - loki
 
-  - name: Loki | Configuring settings file
-    template:
-      src: "templates/config-loki.yml.j2"
-      dest: "{{ loki_config_dir }}/config.yml"
-      owner: "root"
-      group: "{{ loki_group }}"
-      mode: "u=rw,g=r,o="
-    become: yes
-    tags:
-      - loki
+- name: Loki | Stamp the installed version
+  ansible.builtin.file:
+    dest: "{{ loki_base_dir }}/.loki-{{ loki_version }}-installed"
+    state: touch
+    mode: "0644"
+    owner: root
+    group: root
+  become: true
+  changed_when: false
+  tags:
+    - loki
 
-  - name: Loki | Template upgrade script
-    template:
-       src: "templates/upgrade.sh.j2"
-       dest: "{{ loki_base_dir }}/upgrade.sh"
-       owner: root
-       group: root
-       mode: "u=rwx,g=rwx"
-    become: yes
-    tags:
-      - loki
+- name: Loki | Specify permissions
+  ansible.builtin.file:
+    dest: "{{ loki_base_dir }}/loki-linux-{{ package_architecture }}"
+    mode: "u=rwx,g=rx,o=rx"
+    owner: root
+    group: "{{ loki_group }}"
+  become: true
+  tags:
+    - loki
 
-  - name: Loki | Configuring systemd file
-    template:
-      src: "templates/systemd_loki.service.j2"
-      dest: /etc/systemd/system/loki.service
-      mode: 0644
-    when: docker_test is not defined
-    become: yes
-    tags:
-      - loki
+- name: Loki | link distrution
+  ansible.builtin.file:
+    src: "{{ loki_base_dir }}/loki-linux-{{ package_architecture }}"
+    dest: "{{ loki_base_dir }}/loki"
+    owner: root
+    group: "{{ loki_group }}"
+    state: link
+    force: true
+  become: true
+  tags:
+    - loki
 
-  - name: Loki  | Configuring startup
-    service: name="loki" state="started" enabled="yes"
-    when: docker_test is not defined
-    become: yes
-    tags:
-      - loki
+- name: Loki | Configuring settings file
+  ansible.builtin.template:
+    src: "templates/config-loki.yml.j2"
+    dest: "{{ loki_config_dir }}/config.yml"
+    owner: root
+    group: "{{ loki_group }}"
+    mode: "u=rw,g=r,o="
+  become: true
+  notify: Restart loki
+  tags:
+    - loki
 
-  - name: LogCli | Download distribution
-    get_url:
-      url: "{{ logcli_dist_url }}"
-      dest: "{{ logcli_dist_location }}"
-    become: yes
-    become_user: "{{ loki_user }}"
-    tags:
-      - loki
+- name: Loki | Template upgrade script
+  ansible.builtin.template:
+    src: "templates/upgrade.sh.j2"
+    dest: "{{ loki_base_dir }}/upgrade.sh"
+    owner: root
+    group: root
+    mode: "u=rwx,g=rwx"
+  become: true
+  tags:
+    - loki
 
-  - name: LogCli | unpack distribution
-    unarchive:
-      src: "{{ logcli_dist_location }}"
-      dest: "{{ loki_base_dir }}"
-      remote_src: yes
-      mode: u+rw,g-wx,o-rwx
-    become: yes
-    tags:
-      - loki
+- name: Loki | Configuring systemd file
+  ansible.builtin.template:
+    src: "templates/systemd_loki.service.j2"
+    dest: /etc/systemd/system/loki.service
+    mode: "0644"
+  when: loki_service_mgr == 'systemd'
+  become: true
+  notify: Restart loki
+  tags:
+    - loki
 
-  - name: LogCli | Specify permissions
-    file:
-      dest: "{{ loki_base_dir }}/logcli-linux-{{ package_architecture }}"
-      mode: "u=rwx,g=rx,o=rx"
-      owner: "root"
-      group: "{{ loki_group }}"
-    become: yes
-    tags:
-      - loki
+- name: Loki | Ensure OpenRC log files (supervise-daemon opens the redirects as
+    the target user, which cannot create files in /var/log)
+  # force:false creates them only when absent and never truncates existing logs
+  ansible.builtin.copy:
+    content: ""
+    dest: "{{ item }}"
+    owner: "{{ loki_user }}"
+    group: "{{ loki_group }}"
+    mode: "0640"
+    force: false
+  loop:
+    - /var/log/loki.log
+    - /var/log/loki.err
+  when: loki_service_mgr == 'openrc'
+  become: true
+  tags:
+    - loki
 
-  - name: LogCli | link distrution
-    file:
-      src: "{{ loki_base_dir }}/logcli-linux-{{ package_architecture }}"
-      dest: "{{ loki_base_dir }}/logcli"
-      owner: "root"
-      group: "{{ loki_group }}"
-      state: link
-    become: yes
-    tags:
-      - loki
+- name: Loki | Configuring OpenRC file
+  ansible.builtin.template:
+    src: "templates/openrc_loki.j2"
+    dest: /etc/init.d/loki
+    mode: "0755"
+  when: loki_service_mgr == 'openrc'
+  become: true
+  notify: Restart loki
+  tags:
+    - loki
 
-  - name: PromTail | Download distribution
-    get_url:
-      url: "{{ promtail_dist_url }}"
-      dest: "{{ promtail_dist_location }}"
-    become: yes
-    become_user: "{{ loki_user }}"
-    tags:
-      - loki
+# Flush template-change restarts BEFORE the start tasks: on a fresh run both
+# templates are "changed" and the handler starts the service exactly once.
+# Starting first and restarting after collided with loki's slow socket
+# release (bind: address already in use -> supervise-daemon respawn loop).
+- name: Loki | Flush handlers
+  ansible.builtin.meta: flush_handlers
 
-  - name: PromTail | unpack distribution
-    unarchive:
-      src: "{{ promtail_dist_location }}"
-      dest: "{{ loki_base_dir }}"
-      remote_src: yes
-      mode: u+rw,g-wx,o-rwx
-    become: yes
-    tags:
-      - loki
+- name: Loki | Configuring startup (systemd)
+  ansible.builtin.systemd:
+    name: loki
+    state: started
+    enabled: true
+    daemon_reload: true
+  when: loki_service_mgr == 'systemd'
+  become: true
+  tags:
+    - loki
 
-  - name: PromTail | Specify permissions
-    file:
-      dest: "{{ loki_base_dir }}/promtail-linux-{{ package_architecture }}"
-      mode: "u=rwx,g=rx,o=rx"
-      owner: "root"
-      group: "{{ loki_group }}"
-    become: yes
-    tags:
-      - loki
+- name: Loki | Configuring startup (OpenRC)
+  ansible.builtin.service:
+    name: loki
+    state: started
+    enabled: true
+  when: loki_service_mgr == 'openrc'
+  become: true
+  tags:
+    - loki
 
-  - name: PromTail | link distrution
-    file:
-      src: "{{ loki_base_dir }}/promtail-linux-{{ package_architecture }}"
-      dest: "{{ loki_base_dir }}/promtail"
-      owner: "root"
-      group: "{{ loki_group }}"
-      state: link
-    become: yes
-    tags:
-      - loki
+- name: Loki | Wait until the HTTP API answers /ready
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ loki_http_listen_port }}/ready"
+    status_code: 200
+  register: loki_ready
+  retries: 24
+  delay: 5
+  until: loki_ready.status is defined and loki_ready.status == 200
+  changed_when: false
+  tags:
+    - loki
+
+- name: LogCli | Download distribution (sha256 pinned)
+  ansible.builtin.get_url:
+    url: "{{ logcli_dist_url }}"
+    dest: "{{ logcli_dist_location }}"
+    owner: "{{ loki_user }}"
+    group: "{{ loki_group }}"
+    mode: "0644"
+    checksum: "sha256:{{ loki_artifact_checksums['logcli'][package_architecture] }}"
+  become: true
+  become_user: "{{ loki_user }}"
+  tags:
+    - loki
+
+- name: LogCli | unpack distribution
+  ansible.builtin.unarchive:
+    src: "{{ logcli_dist_location }}"
+    dest: "{{ loki_base_dir }}"
+    remote_src: true
+    mode: u+rw,g-wx,o-rwx
+    creates: "{{ loki_base_dir }}/.logcli-{{ loki_version }}-installed"
+  become: true
+  tags:
+    - loki
+
+- name: LogCli | Stamp the installed version
+  ansible.builtin.file:
+    dest: "{{ loki_base_dir }}/.logcli-{{ loki_version }}-installed"
+    state: touch
+    mode: "0644"
+    owner: root
+    group: root
+  become: true
+  changed_when: false
+  tags:
+    - loki
+
+- name: LogCli | Specify permissions
+  ansible.builtin.file:
+    dest: "{{ loki_base_dir }}/logcli-linux-{{ package_architecture }}"
+    mode: "u=rwx,g=rx,o=rx"
+    owner: root
+    group: "{{ loki_group }}"
+  become: true
+  tags:
+    - loki
+
+- name: LogCli | link distrution
+  ansible.builtin.file:
+    src: "{{ loki_base_dir }}/logcli-linux-{{ package_architecture }}"
+    dest: "{{ loki_base_dir }}/logcli"
+    owner: root
+    group: "{{ loki_group }}"
+    state: link
+    force: true
+  become: true
+  tags:
+    - loki
+
+# NOTE (documented drop): the legacy role also downloaded/unpacked/linked
+# promtail-linux-<arch>.zip. Promtail is retired upstream — the 3.7.11
+# release carries NO promtail asset at all (full asset list probed
+# 2026-12-31; last traces were 3.4.x rpm/deb, zips gone earlier; upstream
+# routes log shippers to Grafana Alloy / OTel). Promtail's install is now
+# the sa_loki_promtail role's concern.
