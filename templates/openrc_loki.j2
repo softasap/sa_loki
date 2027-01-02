@@ -1,0 +1,27 @@
+#!/sbin/openrc-run
+# CI/CD managed
+# Do NOT modify this file by hand!
+
+name="Grafana Loki"
+description="Loki log aggregation server"
+
+# supervise-daemon keeps the process alive (the systemd unit's Restart=always
+# equivalent) and handles backgrounding + output_log/error_log; the plain
+# start-stop-daemon --background --make-pidfile recipe proved crash-prone
+# with command_user on the generic/alpine319 box (empty logs, instant
+# "crashed" verdict).
+supervisor=supervise-daemon
+# gentler than the defaults: give a dying predecessor time to release the
+# listening socket before the successor binds (3100 bind conflicts otherwise)
+respawn_delay="5"
+command="{{ loki_dir }}/loki"
+command_args="-config.file {{ loki_config_dir }}/config.yml"
+command_user="{{ loki_user }}:{{ loki_group }}"
+directory="{{ loki_storage_dir }}"
+output_log="/var/log/loki.log"
+error_log="/var/log/loki.err"
+
+depend() {
+    need net
+    use logger dns
+}

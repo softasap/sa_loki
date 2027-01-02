@@ -1,4 +1,5 @@
 ---
 # tasks file for sa_loki
 
-  - include_tasks: tasks_loki.yml
+- name: Loki | Include loki payload tasks
+  ansible.builtin.include_tasks: tasks_loki.yml

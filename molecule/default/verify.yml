@@ -1,0 +1,229 @@
+---
+# Verify: layout + version + config-validity + service asserts AND the GOLD
+# log-pipeline acceptance — Loki must EXECUTE the log pipeline end-to-end:
+#   1. `loki --version` == pinned release; `logcli --version` == pinned
+#   2. managed layout + config validates against the installed binary
+#      (`loki -config.file=... -verify-config`)
+#   3. service active + enabled (systemd platforms; OpenRC on alpine)
+#   4. GOLD push: POST a unique control-side payload via /loki/api/v1/push
+#   5. GOLD query: /loki/api/v1/query_range returns the payload line
+#   6. logcli reads the entry back over the API too
+#   7. RESTART SURVIVAL: service restarted -> /ready -> the payload is STILL
+#      queryable (proves the storage/WAL dir wiring)
+# Presence checks alone do not count; steps 4-7 are the bar.
+- name: Verify Loki installation and GOLD log round-trip
+  hosts: all
+  gather_facts: true
+  become: true
+  # role defaults are not auto-loaded in the verify play — reuse the file
+  vars_files:
+    - ../../defaults/main.yml
+
+  vars:
+    __loki_bin: "{{ loki_base_dir }}/loki"
+    __logcli_bin: "{{ loki_base_dir }}/logcli"
+    __loki_url: "http://127.0.0.1:{{ loki_http_listen_port }}"
+
+  tasks:
+    - name: Verify | Resolve the unit path per service manager
+      ansible.builtin.set_fact:
+        __loki_unit_path: "{{ '/etc/systemd/system/loki.service' if ansible_service_mgr == 'systemd' else '/etc/init.d/loki' }}"
+
+    - name: Verify | Stat the managed layout
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      register: loki_layout
+      loop:
+        - "{{ loki_base_dir }}"
+        - "{{ __loki_bin }}"
+        - "{{ __logcli_bin }}"
+        - "{{ loki_config_dir }}/config.yml"
+        - "{{ loki_storage_dir }}"
+        - "{{ __loki_unit_path }}"
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Verify | Assert layout exists
+      ansible.builtin.assert:
+        that: item.stat.exists
+        fail_msg: "{{ item.item }} is missing"
+        success_msg: "{{ item.item }} ok"
+      loop: "{{ loki_layout.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Verify | Installed loki version
+      ansible.builtin.command: "{{ __loki_bin }} --version"
+      changed_when: false
+      register: loki_version_out
+
+    - name: Verify | Assert installed loki version == pinned release
+      ansible.builtin.assert:
+        that:
+          - loki_version_out.stdout_lines[0].split(' ')[2] == loki_version
+        fail_msg: "installed '{{ loki_version_out.stdout_lines[0] }}' != pinned {{ loki_version }}"
+        success_msg: "observed {{ loki_version_out.stdout_lines[0] }} on {{ ansible_distribution }} {{ ansible_distribution_version }} ({{ ansible_os_family }}, mgr {{ ansible_service_mgr }})"
+
+    - name: Verify | Installed logcli version (version banner goes to stderr)
+      ansible.builtin.shell: "{{ __logcli_bin }} --version 2>&1"
+      changed_when: false
+      register: logcli_version_out
+
+    - name: Verify | Assert installed logcli version == pinned release
+      ansible.builtin.assert:
+        that:
+          - logcli_version_out.stdout_lines[0].split(' ')[2] == loki_version
+        fail_msg: "installed '{{ logcli_version_out.stdout_lines[0] }}' != pinned {{ loki_version }}"
+        success_msg: "logcli {{ logcli_version_out.stdout_lines[0] }}"
+
+    - name: Verify | Config validates against the installed binary (current schema)
+      ansible.builtin.command: "{{ __loki_bin }} -config.file {{ loki_config_dir }}/config.yml -verify-config"
+      changed_when: false
+      register: loki_verify_config_out
+
+    - name: Verify | Assert config validity
+      ansible.builtin.assert:
+        that:
+          - loki_verify_config_out.rc == 0
+          - (loki_verify_config_out.stdout + loki_verify_config_out.stderr) is contains('config is valid')
+        fail_msg: "loki rejected its managed config: {{ (loki_verify_config_out.stdout + loki_verify_config_out.stderr) | default('no output') }}"
+        success_msg: "managed config is valid per loki -verify-config"
+
+    - name: Verify | Collect service facts (systemd platforms)
+      ansible.builtin.service_facts:
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert loki service active + enabled (systemd)
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.services['loki.service'].state == 'running'
+          - ansible_facts.services['loki.service'].status == 'enabled'
+        fail_msg: "loki service not running/enabled under systemd"
+        success_msg: "loki service running + enabled"
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert loki service active (OpenRC / alpine)
+      ansible.builtin.command: /sbin/rc-service loki status
+      changed_when: false
+      register: loki_rc_status
+      when: ansible_service_mgr == 'openrc'
+
+    - name: Verify | Assert loki service active rc (OpenRC / alpine)
+      ansible.builtin.assert:
+        that: loki_rc_status.rc == 0
+        fail_msg: "rc-service loki status failed (rc {{ loki_rc_status.rc }})"
+        success_msg: "loki service started under OpenRC"
+      when: ansible_service_mgr == 'openrc'
+
+    - name: Verify | Assert loki service enabled in default runlevel (OpenRC / alpine)
+      ansible.builtin.command: /sbin/rc-update show default
+      changed_when: false
+      register: loki_rc_update_out
+      when: ansible_service_mgr == 'openrc'
+
+    - name: Verify | Assert loki in default runlevel (OpenRC / alpine)
+      ansible.builtin.assert:
+        that: loki_rc_update_out.stdout is contains('loki')
+        fail_msg: "loki not in the default runlevel"
+        success_msg: "loki in default runlevel"
+      when: ansible_service_mgr == 'openrc'
+
+    # ---- GOLD: unique control-side payload --------------------------------
+    - name: Verify | GOLD | Build the unique roundtrip payload
+      ansible.builtin.set_fact:
+        loki_gold_marker: "gold-{{ inventory_hostname }}-{{ ansible_date_time.epoch }}-sa-loki-roundtrip"
+        loki_gold_query_expr: '{job="gold"}'
+
+    - name: Verify | GOLD | Push the payload via the HTTP API
+      ansible.builtin.uri:
+        url: "{{ __loki_url }}/loki/api/v1/push"
+        method: POST
+        status_code: 204
+        body_format: json
+        body:
+          streams:
+            - stream:
+                job: gold
+                source: molecule
+              values:
+                - ["{{ ansible_date_time.epoch }}000000000", "{{ loki_gold_marker }}"]
+      register: loki_gold_push
+
+    - name: Verify | GOLD | Query the payload back via query_range
+      ansible.builtin.uri:
+        url: "{{ __loki_url }}/loki/api/v1/query_range?query={{ loki_gold_query_expr | urlencode }}&since=1h&limit=100"
+        method: GET
+        return_content: true
+        status_code: 200
+      register: loki_gold_query
+      retries: 12
+      delay: 5
+      until:
+        - loki_gold_query.status is defined
+        - loki_gold_query.status == 200
+        - loki_gold_query.content is contains(loki_gold_marker)
+
+    - name: Verify | GOLD | Assert the pushed log line came back verbatim
+      ansible.builtin.assert:
+        that: loki_gold_query.content is contains(loki_gold_marker)
+        fail_msg: "query_range did NOT return the pushed payload {{ loki_gold_marker }}"
+        success_msg: "query_range returned the pushed payload"
+
+    - name: Verify | GOLD | logcli reads the entry back over the API
+      ansible.builtin.command:
+        argv:
+          - "{{ __logcli_bin }}"
+          - "--addr"
+          - "{{ __loki_url }}"
+          - "query"
+          - "--limit"
+          - "10"
+          - "--since"
+          - "2h"
+          - '{job="gold"}'
+      changed_when: false
+      register: loki_gold_logcli_out
+      retries: 12
+      delay: 5
+      until: loki_gold_logcli_out.stdout is contains(loki_gold_marker)
+
+    # ---- GOLD: restart survival -------------------------------------------
+    - name: Verify | GOLD | Restart the loki service (systemd)
+      ansible.builtin.systemd:
+        name: loki
+        state: restarted
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | GOLD | Restart the loki service (OpenRC / alpine)
+      ansible.builtin.command: /sbin/rc-service loki restart
+      changed_when: true
+      when: ansible_service_mgr == 'openrc'
+
+    - name: Verify | GOLD | Wait for loki readiness after restart
+      ansible.builtin.uri:
+        url: "{{ __loki_url }}/ready"
+        status_code: 200
+      register: loki_ready_after_restart
+      retries: 24
+      delay: 5
+      until: loki_ready_after_restart.status is defined and loki_ready_after_restart.status == 200
+
+    - name: Verify | GOLD | Re-query the payload after the service restart
+      ansible.builtin.uri:
+        url: "{{ __loki_url }}/loki/api/v1/query_range?query={{ loki_gold_query_expr | urlencode }}&since=1h&limit=100"
+        method: GET
+        return_content: true
+        status_code: 200
+      register: loki_gold_query_after_restart
+      retries: 12
+      delay: 5
+      until:
+        - loki_gold_query_after_restart.status is defined
+        - loki_gold_query_after_restart.status == 200
+        - loki_gold_query_after_restart.content is contains(loki_gold_marker)
+
+    - name: Verify | GOLD | Assert restart survival (payload still queryable)
+      ansible.builtin.assert:
+        that: loki_gold_query_after_restart.content is contains(loki_gold_marker)
+        fail_msg: "pushed payload was LOST across a service restart — storage/WAL dir wiring is broken"
+        success_msg: "payload survived the service restart (storage/WAL wiring proven)"

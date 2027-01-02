@@ -1,13 +1,32 @@
 ---
 # defaults file for sa_loki
 
-loki_user:   loki
-loki_group:  loki
+loki_user: loki
+loki_group: loki
 
 loki_base_dir: /opt/loki
 loki_dir: "{{ loki_base_dir }}"
 loki_config_dir: /etc/loki
-loki_version: "2.4.1"
+# TSDB chunks / rules / index / compactor state live under this prefix
+# (this is the dir whose wiring the GOLD restart-survival check proves)
+loki_storage_dir: /var/lib/loki
+
+loki_http_listen_port: 3100
+
+# Current upstream line (3.x). Legacy role pinned 2.4.1 (schema v11,
+# boltdb/filesystem — long gone from the supported config schema).
+# As of 2026-12-31 the latest release is 3.7.11 (verified live via the
+# GitHub releases API). NOTE: overriding loki_version requires overriding
+# loki_artifact_checksums too — get_url refuses a mismatched artifact.
+loki_version: "3.7.11"
+
+loki_enable_ruler: false
+
+# legacy interface vars kept; in the current schema the WAL is wired
+# under ingester.wal (top-level `wal:` was rejected by 3.7.11, verified
+# against the real binary with -verify-config)
+loki_wal_enabled: true
+loki_wal_dir: "{{ loki_storage_dir }}/wal"
 
 architecture_map:
   amd64: amd64
@@ -25,10 +44,15 @@ loki_dist_location: "{{ loki_base_dir }}/loki-linux-{{ package_architecture }}.z
 logcli_dist_url: "https://github.com/grafana/loki/releases/download/v{{ loki_version }}/logcli-linux-{{ package_architecture }}.zip"
 logcli_dist_location: "{{ loki_base_dir }}/logcli-linux-{{ package_architecture }}.zip"
 
-promtail_dist_url: "https://github.com/grafana/loki/releases/download/v{{ loki_version }}/promtail-linux-{{ package_architecture }}.zip"
-promtail_dist_location: "{{ loki_base_dir }}/promtail-linux-{{ package_architecture }}.zip"
-
-loki_enable_ruler: false
-
-loki_wal_enabled: true
-loki_wal_dir: "/var/lib/loki/wal"
+# sha256 of the release zips, from the official SHA256SUMS sidecar of
+# v3.7.11 (pinned 2026-12-31). The 3.x binaries are statically linked Go,
+# so the same amd64/arm/arm64 asset serves glibc and musl (alpine) hosts.
+loki_artifact_checksums:
+  loki:
+    amd64: "85063c20203a7c1f24c2eaab3b057ae088a849118a1ee7828351785ce195af79"
+    arm: "42ebeb03dc7f5e6275a77d9d53d58258114947045475d4ecda49aacfffc082a7"
+    arm64: "d298898ecc1452337db75a5eef71250a541d1d18b8277730ce5987920ec8d1e3"
+  logcli:
+    amd64: "105e26da6cc476a204fc7f5e65d81f9f3b8e8da15ae58da14e2b45cc5514aae9"
+    arm: "50d6ae0c2516851ee0275b4c4df1776f946adc4d638cb52f4a0186bf603da60b"
+    arm64: "94b4126170dd99e48a6a141c551ccd26c3d4ffebd8afa450d9debd9818817cca"

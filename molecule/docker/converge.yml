@@ -1,35 +1,47 @@
 ---
+# RULE: no play-level become (same as the default scenario).
 - name: Converge
   hosts: all
-  become: true
+  gather_facts: false
 
-  vars:
-    ansible_python_interpreter: auto
-#  roles:
-#    - {
-#        role: "{{ role_under_test | default('role_under_test') }}",
-#        firewall_used: docker,
-#        docker_test: true,
-#        preferred_python_version: "3"
-#      }
   pre_tasks:
-    - name: Update packages
-      apt: update_cache=yes
-      when: ansible_pkg_mgr=="apt"
+    - name: Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
 
-    - name: Update packages
-      dnf: update_cache=yes
-      when: ansible_pkg_mgr=="dnf"
+    - name: Bootstrap python3 for Ansible (image ships it; kept for symmetry)
+      ansible.builtin.raw: |
+        command -v /usr/bin/python3 >/dev/null 2>&1 && exit 0
+        if command -v apt-get >/dev/null 2>&1; then apt-get update && apt-get install -y --no-install-recommends python3; \
+        else echo "no known package manager for python3 bootstrap"; exit 1; fi
+      become: true
+      changed_when: false
 
-    - name: Update packages
-      yum: update_cache=yes
-      when: ansible_pkg_mgr=="yum"
+    - name: Gather facts
+      ansible.builtin.setup:
+
+    - name: Set default facts
+      ansible.builtin.set_fact:
+        remote_ip_address: "{{ ansible_hostname }}"
+
+    # geerlingguy images carry months-old apt lists — the role installs
+    # unzip, so refresh first. retries ride out the dpkg lock.
+    - name: Refresh apt package lists
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 86400
+      become: true
+      retries: 5
+      delay: 30
+      register: apt_refresh
+      until: apt_refresh is not failed
+      when: ansible_pkg_mgr == 'apt'
 
   tasks:
-   - name: Apply role runtime
-     include_role:
-       name: "{{ role_under_test | default('role_under_test') }}"
-     vars:
-       firewall_used: docker,
-       docker_test: true,
-       preferred_python_version: "3"
+    - name: Apply role under test
+      ansible.builtin.include_role:
+        name: "{{ role_under_test }}"
+      vars:
+        firewall_used: docker
+        docker_test: true
+        preferred_python_version: "3"
